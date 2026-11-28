@@ -31,6 +31,7 @@ public final class GpuBrokerClient implements AutoCloseable {
     private final GpuBrokerHttp http;
     private final ActorSystem system;
     private final ActorRef<SubmissionTracker> tracker;
+    private final ActorRef<BrokerPoller> poller;
     private final Scheduler scheduler;
     private volatile boolean closed = false;
 
@@ -43,12 +44,32 @@ public final class GpuBrokerClient implements AutoCloseable {
      *                                 submitter (see {@code BackgroundJobAdmissionControl_260820_oo01})
      */
     public GpuBrokerClient(String baseUrl, String submitterId, int targetInFlightPerQueue) {
-        this.http = new GpuBrokerHttp(baseUrl, submitterId);
+        this(new GpuBrokerHttp(baseUrl, submitterId), submitterId, targetInFlightPerQueue, POLL_INTERVAL);
+    }
+
+    /** The wiring, with the broker's HTTP side and the poll interval given: what tests with a stand-in broker use. */
+    GpuBrokerClient(GpuBrokerHttp http, String submitterId, int targetInFlightPerQueue, Duration pollInterval) {
+        this.http = http;
         this.system = new ActorSystem("gpu-broker-client-" + submitterId);
-        this.tracker = system.actorOf("submission-tracker", new SubmissionTracker(targetInFlightPerQueue, http));
+        this.poller = system.actorOf(BrokerPoller.ACTOR, new BrokerPoller(http));
+        this.tracker = system.actorOf("submission-tracker", new SubmissionTracker(targetInFlightPerQueue, this::askBroker));
         this.scheduler = new Scheduler();
         scheduler.scheduleWithFixedDelay("poll", tracker, SubmissionTracker::pollOutstanding,
-                POLL_INTERVAL.toSeconds(), POLL_INTERVAL.toSeconds(), TimeUnit.SECONDS);
+                pollInterval.toMillis(), pollInterval.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Sends one question to the poller actor and returns at once. The answer, or the failure to get one, is {@code tell}ed
+     * to the tracker from the future's callback; nothing here waits, so neither the tracker nor the scheduler stops.
+     */
+    private void askBroker(String queueName, String jobId) {
+        poller.ask(p -> p.poll(queueName, jobId)).whenComplete((result, error) -> {
+            if (error == null) {
+                tracker.tell(t -> t.polled(queueName, jobId, result));
+            } else {
+                tracker.tell(t -> t.pollFailed(jobId));
+            }
+        });
     }
 
     /**
@@ -67,7 +88,7 @@ public final class GpuBrokerClient implements AutoCloseable {
 
     /**
      * Blocks the calling thread until {@code queueName} has room (see the class Javadoc), then
-     * submits. {@code onComplete}, if given, runs on {@link SubmissionTracker}'s polling thread
+     * submits. {@code onComplete}, if given, runs on {@link SubmissionTracker}'s actor thread
      * once the job reaches {@code DONE}/{@code FAILED} -- keep it quick and non-blocking, the
      * same way any actor message handler should be.
      */

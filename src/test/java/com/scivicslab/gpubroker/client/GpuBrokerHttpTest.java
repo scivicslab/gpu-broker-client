@@ -52,4 +52,59 @@ class GpuBrokerHttpTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void getJobResult_aBrokerThatNeverAnswers_failsAfterTheTimeout_insteadOfHangingTheCaller() throws Exception {
+        com.sun.net.httpserver.HttpServer server =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        server.createContext("/", exchange -> {
+            try {
+                release.await();
+            } catch (InterruptedException ignored) {
+                // released at the end of the test
+            }
+            exchange.close();
+        });
+        server.start();
+        try {
+            GpuBrokerHttp real = new GpuBrokerHttp("http://127.0.0.1:" + server.getAddress().getPort(), "test",
+                    java.time.Duration.ofMillis(300));
+            long start = System.nanoTime();
+            GpuBrokerClientException e = assertThrows(GpuBrokerClientException.class, () -> real.getJobResult("q", "stuck"));
+            long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
+            org.junit.jupiter.api.Assertions.assertTrue(elapsedMillis < 5_000, "gave up after the timeout, took " + elapsedMillis);
+            org.junit.jupiter.api.Assertions.assertTrue(e.getMessage().contains("timed out"), e.getMessage());
+        } finally {
+            release.countDown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void getJobResult_aBrokerThatStallsInTheBody_failsAfterTheTimeoutToo() throws Exception {
+        com.sun.net.httpserver.HttpServer server =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        server.createContext("/", exchange -> {
+            exchange.sendResponseHeaders(200, 1000);   // promises 1000 bytes ...
+            exchange.getResponseBody().write("{".getBytes());
+            exchange.getResponseBody().flush();
+            try {
+                release.await();                        // ... and never delivers them
+            } catch (InterruptedException ignored) {
+                // released at the end of the test
+            }
+            exchange.close();
+        });
+        server.start();
+        try {
+            GpuBrokerHttp real = new GpuBrokerHttp("http://127.0.0.1:" + server.getAddress().getPort(), "test",
+                    java.time.Duration.ofMillis(300));
+            assertThrows(GpuBrokerClientException.class, () -> real.getJobResult("q", "stuck"));
+        } finally {
+            release.countDown();
+            server.stop(0);
+        }
+    }
 }

@@ -21,9 +21,34 @@ import org.junit.jupiter.api.Test;
 @DisplayName("SubmissionTracker — per-queueName admission and completion-driven release")
 class SubmissionTrackerTest {
 
+    /**
+     * A tracker whose questions are answered on the spot by {@code poller}: the {@link SubmissionTracker.PollRequest} runs
+     * the question and hands the answer (or the failure) straight back, the way {@link GpuBrokerClient} does through its
+     * poller actor, only without the actors.
+     */
+    static SubmissionTracker inline(int target, JobResultPoller poller) {
+        return inline(target, poller, java.time.Duration.ofMinutes(2), java.time.Instant::now);
+    }
+
+    static SubmissionTracker inline(int target, JobResultPoller poller, java.time.Duration lostAfter,
+                                    java.util.function.Supplier<java.time.Instant> clock) {
+        SubmissionTracker[] self = new SubmissionTracker[1];
+        self[0] = new SubmissionTracker(target, (queue, jobId) -> {
+            JobResult result;
+            try {
+                result = new BrokerPoller(poller).poll(queue, jobId);
+            } catch (GpuBrokerClientException e) {
+                self[0].pollFailed(jobId);
+                return;
+            }
+            self[0].polled(queue, jobId, result);
+        }, lostAfter, clock);
+        return self[0];
+    }
+
     @Test
     void requestSlot_isImmediatelyGranted_belowTarget() {
-        SubmissionTracker tracker = new SubmissionTracker(2, new FakeJobResultPoller());
+        SubmissionTracker tracker = inline(2, new FakeJobResultPoller());
 
         assertTrue(tracker.requestSlot("q1").isDone());
         assertTrue(tracker.requestSlot("q1").isDone());
@@ -31,7 +56,7 @@ class SubmissionTrackerTest {
 
     @Test
     void requestSlot_parksTheCaller_atTarget() {
-        SubmissionTracker tracker = new SubmissionTracker(1, new FakeJobResultPoller());
+        SubmissionTracker tracker = inline(1, new FakeJobResultPoller());
 
         assertTrue(tracker.requestSlot("q1").isDone());
         assertFalse(tracker.requestSlot("q1").isDone());
@@ -40,7 +65,7 @@ class SubmissionTrackerTest {
     @Test
     void pollOutstanding_releasesTheWaitingSlot_oncePendingBecomesDone() {
         FakeJobResultPoller poller = new FakeJobResultPoller();
-        SubmissionTracker tracker = new SubmissionTracker(1, poller);
+        SubmissionTracker tracker = inline(1, poller);
 
         tracker.requestSlot("q1").join();
         CompletableFuture<Void> secondSlot = tracker.requestSlot("q1");
@@ -58,7 +83,7 @@ class SubmissionTrackerTest {
     @Test
     void pollOutstanding_invokesTheCompletionCallback() {
         FakeJobResultPoller poller = new FakeJobResultPoller();
-        SubmissionTracker tracker = new SubmissionTracker(5, poller);
+        SubmissionTracker tracker = inline(5, poller);
         List<JobResult.Status> seen = new ArrayList<>();
 
         tracker.requestSlot("q1").join();
@@ -73,7 +98,7 @@ class SubmissionTrackerTest {
     @Test
     void isDrained_falseUntilEveryOutstandingJobCompletes() {
         FakeJobResultPoller poller = new FakeJobResultPoller();
-        SubmissionTracker tracker = new SubmissionTracker(5, poller);
+        SubmissionTracker tracker = inline(5, poller);
 
         assertTrue(tracker.isDrained());
 
@@ -88,7 +113,7 @@ class SubmissionTrackerTest {
 
     @Test
     void releaseSlot_withoutAnyJobRecorded_admitsTheParkedWaiter() {
-        SubmissionTracker tracker = new SubmissionTracker(1, new FakeJobResultPoller());
+        SubmissionTracker tracker = inline(1, new FakeJobResultPoller());
 
         tracker.requestSlot("q1").join();                       // reserved, then the POST fails
         CompletableFuture<Void> secondSlot = tracker.requestSlot("q1");
@@ -100,7 +125,7 @@ class SubmissionTrackerTest {
 
     @Test
     void releaseSlot_withoutAnyWaiter_lowersTheCountSoTheNextRequestIsGranted() {
-        SubmissionTracker tracker = new SubmissionTracker(1, new FakeJobResultPoller());
+        SubmissionTracker tracker = inline(1, new FakeJobResultPoller());
 
         tracker.requestSlot("q1").join();
         tracker.releaseSlot("q1");
@@ -143,7 +168,7 @@ class SubmissionTrackerTest {
     void pollOutstanding_keepsAJobTheBrokerAnswers404For_untilTheGracePeriodPasses() {
         LostJobPoller poller = new LostJobPoller();
         java.time.Instant[] now = {java.time.Instant.parse("2026-10-25T00:00:00Z")};
-        SubmissionTracker tracker = new SubmissionTracker(1, poller, java.time.Duration.ofSeconds(60), () -> now[0]);
+        SubmissionTracker tracker = inline(1, poller, java.time.Duration.ofSeconds(60), () -> now[0]);
         tracker.requestSlot("q1");
         java.util.List<JobResult> reported = new java.util.ArrayList<>();
         tracker.recordSubmitted("q1", "job-1", reported::add);
@@ -160,7 +185,7 @@ class SubmissionTrackerTest {
     void pollOutstanding_reportsALostJobFailed_andGivesItsSlotBack() {
         LostJobPoller poller = new LostJobPoller();
         java.time.Instant[] now = {java.time.Instant.parse("2026-10-25T00:00:00Z")};
-        SubmissionTracker tracker = new SubmissionTracker(1, poller, java.time.Duration.ofSeconds(60), () -> now[0]);
+        SubmissionTracker tracker = inline(1, poller, java.time.Duration.ofSeconds(60), () -> now[0]);
         tracker.requestSlot("q1");
         java.util.List<JobResult> reported = new java.util.ArrayList<>();
         tracker.recordSubmitted("q1", "job-1", reported::add);
@@ -183,7 +208,7 @@ class SubmissionTrackerTest {
         LostJobPoller poller = new LostJobPoller();
         poller.unreachable = true;
         java.time.Instant[] now = {java.time.Instant.parse("2026-10-25T00:00:00Z")};
-        SubmissionTracker tracker = new SubmissionTracker(1, poller, java.time.Duration.ofSeconds(60), () -> now[0]);
+        SubmissionTracker tracker = inline(1, poller, java.time.Duration.ofSeconds(60), () -> now[0]);
         tracker.requestSlot("q1");
         java.util.List<JobResult> reported = new java.util.ArrayList<>();
         tracker.recordSubmitted("q1", "job-1", reported::add);
@@ -200,7 +225,7 @@ class SubmissionTrackerTest {
         java.util.concurrent.atomic.AtomicBoolean known = new java.util.concurrent.atomic.AtomicBoolean(false);
         JobResultPoller flaky = (queue, id) -> known.get() ? JobResult.pending() : JobResult.unknown();
         java.time.Instant[] now = {java.time.Instant.parse("2026-10-25T00:00:00Z")};
-        SubmissionTracker tracker = new SubmissionTracker(1, flaky, java.time.Duration.ofSeconds(60), () -> now[0]);
+        SubmissionTracker tracker = inline(1, flaky, java.time.Duration.ofSeconds(60), () -> now[0]);
         tracker.requestSlot("q1");
         java.util.List<JobResult> reported = new java.util.ArrayList<>();
         tracker.recordSubmitted("q1", "job-1", reported::add);

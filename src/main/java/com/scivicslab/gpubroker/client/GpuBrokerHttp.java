@@ -14,19 +14,29 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * The only class in this package that speaks HTTP to {@code quarkus-gpu-broker}'s async path
  * ({@code POST /jobs/{queueName}}, {@code GET /jobs/{queueName}/{jobId}}). Stateless beyond its
  * {@code baseUrl}/{@code submitterId} -- safe to call from {@link GpuBrokerClient#submit} (the
- * caller's own thread) and from {@link SubmissionTracker#pollOutstanding} (that actor's own
+ * caller's own thread) and from {@link BrokerPoller} (that actor's own
  * mailbox thread) alike.
  */
 final class GpuBrokerHttp implements JobResultPoller {
 
     private final String baseUrl;
     private final String submitterId;
-    private final HttpClient httpClient = HttpClient.newHttpClient();
+    /** The longest one question about a job may take, connect and body included; past it the question fails and is asked again later. */
+    static final java.time.Duration POLL_TIMEOUT = java.time.Duration.ofSeconds(10);
+
+    private final java.time.Duration pollTimeout;
+    private final HttpClient httpClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     GpuBrokerHttp(String baseUrl, String submitterId) {
+        this(baseUrl, submitterId, POLL_TIMEOUT);
+    }
+
+    GpuBrokerHttp(String baseUrl, String submitterId, java.time.Duration pollTimeout) {
         this.baseUrl = baseUrl;
         this.submitterId = submitterId;
+        this.pollTimeout = pollTimeout;
+        this.httpClient = HttpClient.newBuilder().connectTimeout(pollTimeout).build();
     }
 
     /** Returns the new {@code jobId}. Throws {@link GpuBrokerClientException} on anything but {@code 202}. */
@@ -93,9 +103,10 @@ final class GpuBrokerHttp implements JobResultPoller {
     public JobResult getJobResult(String queueName, String jobId) {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(baseUrl + "/jobs/" + queueName + "/" + jobId))
+                .timeout(pollTimeout)
                 .GET()
                 .build();
-        HttpResponse<byte[]> response = send(request, HttpResponse.BodyHandlers.ofByteArray());
+        HttpResponse<byte[]> response = sendWithin(request, HttpResponse.BodyHandlers.ofByteArray());
         if (response.statusCode() == 404) {
             return JobResult.unknown();
         }
@@ -120,6 +131,26 @@ final class GpuBrokerHttp implements JobResultPoller {
             return new JobResult(status, body, contentType, error, createdAt);
         } catch (IOException e) {
             throw new GpuBrokerClientException("malformed JobResult JSON", e);
+        }
+    }
+
+    /**
+     * Like {@link #send}, but the whole answer, body included, must be in within {@link #pollTimeout}: a request
+     * timeout alone does not bound the reading of the body.
+     */
+    private <T> HttpResponse<T> sendWithin(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler) {
+        var pending = httpClient.sendAsync(request, bodyHandler);
+        try {
+            return pending.get(pollTimeout.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            pending.cancel(true);
+            throw new GpuBrokerClientException(request.method() + " " + request.uri() + " timed out after " + pollTimeout, e);
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw new GpuBrokerClientException(request.method() + " " + request.uri() + " failed", e.getCause());
+        } catch (InterruptedException e) {
+            pending.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new GpuBrokerClientException(request.method() + " " + request.uri() + " interrupted", e);
         }
     }
 
