@@ -7,10 +7,10 @@ package com.scivicslab.gpubroker.client;
  *
  * <p>A leaf: it holds no actor and no future, and asks no actor. Messages are sent with {@code tell}/{@code ask} only;
  * {@code tellNow}/{@code askNow} are not used on it, because they would run the question on the caller's thread and
- * overtake the questions already waiting. The caller never waits on the answer: it hangs a callback on the {@code ask}'s
- * future that {@code tell}s the result to the tracker. A question that cannot be answered (broker unreachable, slow
- * beyond {@link GpuBrokerHttp#POLL_TIMEOUT}, or a status that is not 200/404) fails the {@code ask}; the tracker asks
- * again in its next round.</p>
+ * overtake the questions already waiting. The caller never waits on the answer: the message it {@code tell}s this actor
+ * asks the broker (the actor's own virtual thread may block on that) and {@code tell}s the result to the tracker. A
+ * question that cannot be answered (broker unreachable, slow beyond {@link GpuBrokerHttp#POLL_TIMEOUT}, or a status
+ * that is not 200/404) is reported to the tracker as a failure; the tracker asks again in its next round.</p>
  */
 final class BrokerPoller {
 

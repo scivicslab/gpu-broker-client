@@ -166,7 +166,7 @@ final class GpuBrokerHttp implements JobResultPoller, AutoCloseable {
     }
 
     /**
-     * One request and its whole answer. It runs as a message to an actor made for it, on the system's managed pool; a
+     * One request and its whole answer. It runs as an {@code askNow} on an actor made for it, which gives it a virtual thread of its own to wait on the network; a
      * {@code bounded} one must be in, body included, within {@link #pollTimeout}. The limit is a message the Scheduler sends,
      * when the time comes, to a second actor, which closes the body stream: that ends a read the server has stalled, which a
      * request timeout alone does not.
@@ -179,7 +179,7 @@ final class GpuBrokerHttp implements JobResultPoller, AutoCloseable {
                 ? deadlines.scheduleOnce(name, deadline, Deadline::expire, pollTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 : null;
         try {
-            return exchange.ask(e -> e.run(deadline), system.getManagedThreadPool()).get();
+            return exchange.askNow(e -> e.run(deadline)).get();
         } catch (ExecutionException e) {
             if (e.getCause() instanceof RuntimeException failure) {
                 throw failure;
@@ -198,7 +198,7 @@ final class GpuBrokerHttp implements JobResultPoller, AutoCloseable {
         }
     }
 
-    /** One request: sends it and reads the answer. A plain POJO; its turn waits on the network, on the managed pool. */
+    /** One request: sends it and reads the answer. A plain POJO; its {@code askNow} turn waits on the network, on a virtual thread. */
     private static final class Exchange {
         private final HttpClient client;
         private final HttpRequest request;

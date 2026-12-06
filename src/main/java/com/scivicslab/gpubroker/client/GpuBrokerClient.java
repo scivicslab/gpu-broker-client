@@ -58,16 +58,20 @@ public final class GpuBrokerClient implements AutoCloseable {
     }
 
     /**
-     * Sends one question to the poller actor and returns at once. The answer, or the failure to get one, is {@code tell}ed
-     * to the tracker from the future's callback; nothing here waits, so neither the tracker nor the scheduler stops.
+     * Sends one question to the poller actor and returns at once. The poller's own message asks the broker, which may
+     * take as long as the broker's timeout, and then {@code tell}s the answer, or the failure to get one, to the tracker;
+     * nothing here waits, so neither the tracker nor the scheduler stops.
      */
     private void askBroker(String queueName, String jobId) {
-        poller.ask(p -> p.poll(queueName, jobId)).whenComplete((result, error) -> {
-            if (error == null) {
-                tracker.tell(t -> t.polled(queueName, jobId, result));
-            } else {
+        poller.tell(p -> {
+            JobResult result;
+            try {
+                result = p.poll(queueName, jobId);
+            } catch (RuntimeException e) {
                 tracker.tell(t -> t.pollFailed(jobId));
+                return;
             }
+            tracker.tell(t -> t.polled(queueName, jobId, result));
         });
     }
 
