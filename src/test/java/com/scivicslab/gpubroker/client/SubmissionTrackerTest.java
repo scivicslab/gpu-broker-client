@@ -222,8 +222,8 @@ class SubmissionTrackerTest {
 
     @Test
     void pollOutstanding_theGraceClockRestartsWhenTheBrokerKnowsTheJobAgain() {
-        java.util.concurrent.atomic.AtomicBoolean known = new java.util.concurrent.atomic.AtomicBoolean(false);
-        JobResultPoller flaky = (queue, id) -> known.get() ? JobResult.pending() : JobResult.unknown();
+        boolean[] known = {false};
+        JobResultPoller flaky = (queue, id) -> known[0] ? JobResult.pending() : JobResult.unknown();
         java.time.Instant[] now = {java.time.Instant.parse("2026-10-25T00:00:00Z")};
         SubmissionTracker tracker = inline(1, flaky, java.time.Duration.ofSeconds(60), () -> now[0]);
         tracker.requestSlot("q1");
@@ -232,9 +232,9 @@ class SubmissionTrackerTest {
 
         tracker.pollOutstanding();            // 404 at t=0
         now[0] = now[0].plusSeconds(50);
-        known.set(true);
+        known[0] = true;
         tracker.pollOutstanding();            // known again at t=50: PENDING
-        known.set(false);
+        known[0] = false;
         now[0] = now[0].plusSeconds(50);
         tracker.pollOutstanding();            // 404 again at t=100: the clock starts over
 

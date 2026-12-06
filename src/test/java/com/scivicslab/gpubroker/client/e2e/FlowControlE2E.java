@@ -1,8 +1,11 @@
 package com.scivicslab.gpubroker.client.e2e;
 
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 import com.scivicslab.gpubroker.client.GpuBrokerClient;
+import com.scivicslab.gpubroker.client.JobResult;
 import com.scivicslab.gpubroker.client.Priority;
 
 /**
@@ -28,7 +31,7 @@ class FlowControlE2E {
 
     void run() throws Exception {
         System.out.println("--- FlowControlE2E ---");
-        AtomicInteger completed = new AtomicInteger();
+        List<CompletableFuture<JobResult>> ended = new ArrayList<>();
 
         // Not try-with-resources: close() is called explicitly below to measure its duration,
         // and a plain variable avoids the implicit second close() try-with-resources would add.
@@ -36,8 +39,8 @@ class FlowControlE2E {
 
         long firstBatchStart = System.nanoTime();
         for (int i = 0; i < TARGET; i++) {
-            client.submit(QUEUE_NAME, ("not-a-real-pdf-" + i).getBytes(), "application/octet-stream",
-                    Priority.BACKGROUND, result -> completed.incrementAndGet());
+            ended.add(client.submitForResult(QUEUE_NAME, ("not-a-real-pdf-" + i).getBytes(), "application/octet-stream",
+                    Priority.BACKGROUND));
         }
         long firstBatchMillis = elapsedMillis(firstBatchStart);
         require(firstBatchMillis < 5_000,
@@ -46,8 +49,8 @@ class FlowControlE2E {
 
         long blockingStart = System.nanoTime();
         for (int i = TARGET; i < TOTAL_JOBS; i++) {
-            client.submit(QUEUE_NAME, ("not-a-real-pdf-" + i).getBytes(), "application/octet-stream",
-                    Priority.BACKGROUND, result -> completed.incrementAndGet());
+            ended.add(client.submitForResult(QUEUE_NAME, ("not-a-real-pdf-" + i).getBytes(), "application/octet-stream",
+                    Priority.BACKGROUND));
         }
         long blockingMillis = elapsedMillis(blockingStart);
         require(blockingMillis >= 1_000,
@@ -61,9 +64,10 @@ class FlowControlE2E {
         require(closeMillis < 60_000, "close() should drain and return, took " + closeMillis + "ms");
         System.out.println("close() drained all outstanding jobs in " + closeMillis + "ms");
 
-        require(completed.get() == TOTAL_JOBS,
-                "expected all " + TOTAL_JOBS + " completion callbacks to have fired by close(), got " + completed.get());
-        System.out.println("all " + TOTAL_JOBS + " completion callbacks fired");
+        long completed = ended.stream().filter(CompletableFuture::isDone).count();
+        require(completed == TOTAL_JOBS,
+                "expected all " + TOTAL_JOBS + " result futures to have completed by close(), got " + completed);
+        System.out.println("all " + TOTAL_JOBS + " result futures completed");
         System.out.println("FlowControlE2E: PASSED");
     }
 

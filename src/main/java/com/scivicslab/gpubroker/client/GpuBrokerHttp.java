@@ -139,6 +139,7 @@ final class GpuBrokerHttp implements JobResultPoller {
      * timeout alone does not bound the reading of the body.
      */
     private <T> HttpResponse<T> sendWithin(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler) {
+        // The future is the JDK client's own, joined on the spot with a deadline; nothing of ours runs behind it.
         var pending = httpClient.sendAsync(request, bodyHandler);
         try {
             return pending.get(pollTimeout.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);

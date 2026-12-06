@@ -1,6 +1,8 @@
 package com.scivicslab.gpubroker.client;
 
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -16,8 +18,8 @@ import com.scivicslab.pojoactor.core.scheduler.Scheduler;
  * {@code FlowControlSdkDesign_260820_oo01}.
  *
  * <p>Owns a private {@link ActorSystem} and a {@link SubmissionTracker} actor that hold all
- * flow-control state; nothing in this class touches a {@code Semaphore} or any other raw
- * concurrency primitive directly.
+ * flow-control state; nothing in this class holds a lock, a counter or any other raw
+ * concurrency primitive of its own.
  *
  * <p>Because the tracking is in-process, the calling program must stay alive from the first
  * {@link #submit} until {@link #close} returns -- see {@code FlowControlSdkDesign_260820_oo01},
@@ -26,14 +28,12 @@ import com.scivicslab.pojoactor.core.scheduler.Scheduler;
 public final class GpuBrokerClient implements AutoCloseable {
 
     private static final Duration POLL_INTERVAL = Duration.ofSeconds(2);
-    private static final Duration DRAIN_POLL_INTERVAL = Duration.ofMillis(200);
 
     private final GpuBrokerHttp http;
     private final ActorSystem system;
     private final ActorRef<SubmissionTracker> tracker;
     private final ActorRef<BrokerPoller> poller;
     private final Scheduler scheduler;
-    private volatile boolean closed = false;
 
     /**
      * @param baseUrl                 e.g. {@code "http://192.168.5.9:28003"}
@@ -94,47 +94,70 @@ public final class GpuBrokerClient implements AutoCloseable {
      */
     public JobHandle submit(String queueName, byte[] body, String contentType, Priority priority,
                              Consumer<JobResult> onComplete) {
-        if (closed) {
-            throw new IllegalStateException("GpuBrokerClient is closed");
-        }
-        tracker.ask(t -> t.requestSlot(queueName)).join().join();
-        String jobId;
-        try {
-            jobId = http.postJob(queueName, body, contentType, priority);
-        } catch (RuntimeException e) {
-            // No job exists for pollOutstanding to complete, so nothing else would ever free the
-            // slot reserved above; give it back here or targetPerQueue failures park every later submit.
-            tracker.tell(t -> t.releaseSlot(queueName));
-            throw e;
-        }
+        awaitSlot(queueName);
+        String jobId = post(queueName, body, contentType, priority);
         tracker.tell(t -> t.recordSubmitted(queueName, jobId, onComplete));
         return new JobHandle(jobId, queueName);
     }
 
     /**
-     * Stops accepting new {@link #submit} calls, then blocks until every outstanding job has
-     * reached {@code DONE}/{@code FAILED}, then shuts down the poller and the actor system.
-     * Idempotent -- a second call is a no-op, rather than blocking forever asking a
-     * {@link #system} that {@link ActorSystem#terminate} already shut down.
+     * As {@link #submit}, but the end of the job is a future instead of a callback: it completes with the job's result
+     * (whatever its status) when the job reaches {@code DONE}/{@code FAILED}, so the caller continues with
+     * {@code thenApply}/{@code thenCompose} or joins it. The future is made and completed by {@link SubmissionTracker}'s
+     * own messages. The wait for room in the queue is the same as {@link #submit}'s; when that wait or the POST itself
+     * fails (a closed client included), the returned future is already failed with that exception.
+     */
+    public CompletableFuture<JobResult> submitForResult(String queueName, byte[] body, String contentType,
+                                                         Priority priority) {
+        String jobId;
+        try {
+            awaitSlot(queueName);
+            jobId = post(queueName, body, contentType, priority);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        return tracker.ask(t -> t.recordSubmitted(queueName, jobId)).join();
+    }
+
+    /** Waits for a slot in {@code queueName}; throws {@link IllegalStateException} when the client is closed. */
+    private void awaitSlot(String queueName) {
+        if (!system.isAlive()) {
+            throw new IllegalStateException("GpuBrokerClient is closed");
+        }
+        try {
+            tracker.ask(t -> t.requestSlot(queueName)).join().join();
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof IllegalStateException closed) {
+                throw closed;
+            }
+            throw e;
+        }
+    }
+
+    /** Posts the job; when that fails, the slot taken for it is given back, so that failures do not park every later submit. */
+    private String post(String queueName, byte[] body, String contentType, Priority priority) {
+        try {
+            return http.postJob(queueName, body, contentType, priority);
+        } catch (RuntimeException e) {
+            // No job exists for pollOutstanding to complete, so nothing else would ever free the slot reserved by
+            // awaitSlot; give it back here.
+            tracker.tell(t -> t.releaseSlot(queueName));
+            throw e;
+        }
+    }
+
+    /**
+     * Stops accepting new {@link #submit} calls, then waits until every outstanding job has
+     * reached {@code DONE}/{@code FAILED} (a future the tracker completes), then shuts down the poller and the actor
+     * system. A second call, once the first has finished, is a no-op.
      */
     @Override
     public void close() {
-        if (closed) {
+        if (!system.isAlive()) {
             return;
         }
-        closed = true;
-        while (!tracker.ask(SubmissionTracker::isDrained).join()) {
-            sleepDrainInterval();
-        }
+        tracker.ask(SubmissionTracker::close).join().join();
         scheduler.close();
         system.terminate();
-    }
-
-    private static void sleepDrainInterval() {
-        try {
-            Thread.sleep(DRAIN_POLL_INTERVAL.toMillis());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
     }
 }

@@ -14,8 +14,8 @@ import java.util.function.Supplier;
 /**
  * Counts each {@code queueName}'s not-yet-completed jobs and hands out admission, wrapped as a
  * single POJO-actor so that {@link #requestSlot}, {@link #recordSubmitted}, {@link
- * #pollOutstanding}, and the broker's answers are serialized through one mailbox -- no {@code Semaphore}, no
- * {@code AtomicInteger}, no shared mutable collection touched from more than one thread. See
+ * #pollOutstanding}, and the broker's answers are serialized through one mailbox -- no lock, no
+ * counter object, no shared mutable collection touched from more than one thread. See
  * {@code FlowControlSdkDesign_260820_oo01}.
  *
  * <p>Holds no {@code ActorRef}/{@code ActorSystem} of its own and makes no call that can wait: the
@@ -29,7 +29,13 @@ final class SubmissionTracker {
 
     private final Map<String, Integer> inFlight = new HashMap<>();
     private final Map<String, Deque<CompletableFuture<Void>>> waiting = new HashMap<>();
-    private final Map<String, Map<String, Consumer<JobResult>>> outstanding = new HashMap<>();
+    /** Per job, the future of its end: created by {@link #recordSubmitted} and completed by {@link #polled}, both messages of this actor. */
+    private final Map<String, Map<String, CompletableFuture<JobResult>>> outstanding = new HashMap<>();
+
+    /** Set by {@link #close}: no slot is handed out after it. */
+    private boolean closed;
+    /** The end of {@link #close}: completed, by a message of this actor, when no slot is held any more. */
+    private CompletableFuture<Void> drained;
 
     /** How long the broker may answer 404 for a job before the job is reported {@link JobResult.Status#FAILED}. */
     static final Duration DEFAULT_LOST_AFTER = Duration.ofMinutes(2);
@@ -68,6 +74,9 @@ final class SubmissionTracker {
      * returned future is what the caller (on its own thread, outside this actor) blocks on.
      */
     CompletableFuture<Void> requestSlot(String queueName) {
+        if (closed) {
+            return CompletableFuture.failedFuture(new IllegalStateException("GpuBrokerClient is closed"));
+        }
         int current = inFlight.getOrDefault(queueName, 0);
         if (current < targetPerQueue) {
             inFlight.put(queueName, current + 1);
@@ -79,8 +88,18 @@ final class SubmissionTracker {
     }
 
     /** Registers a just-submitted {@code jobId} for {@link #pollOutstanding} to track. */
+    CompletableFuture<JobResult> recordSubmitted(String queueName, String jobId) {
+        CompletableFuture<JobResult> ended = new CompletableFuture<>();
+        outstanding.computeIfAbsent(queueName, k -> new LinkedHashMap<>()).put(jobId, ended);
+        return ended;
+    }
+
+    /** As {@link #recordSubmitted(String, String)}, with {@code onComplete} (if any) run, in this actor, when the job ends. */
     void recordSubmitted(String queueName, String jobId, Consumer<JobResult> onComplete) {
-        outstanding.computeIfAbsent(queueName, k -> new LinkedHashMap<>()).put(jobId, onComplete);
+        CompletableFuture<JobResult> ended = recordSubmitted(queueName, jobId);
+        if (onComplete != null) {
+            ended.thenAccept(onComplete);
+        }
     }
 
     /**
@@ -91,7 +110,7 @@ final class SubmissionTracker {
      * #pollFailed} message. A slow broker therefore stops the poller actor only, and a job is never asked twice at once.
      */
     void pollOutstanding() {
-        for (Map.Entry<String, Map<String, Consumer<JobResult>>> queueEntry : outstanding.entrySet()) {
+        for (Map.Entry<String, Map<String, CompletableFuture<JobResult>>> queueEntry : outstanding.entrySet()) {
             for (String jobId : queueEntry.getValue().keySet()) {
                 if (asking.add(jobId)) {
                     request.ask(queueEntry.getKey(), jobId);
@@ -107,7 +126,7 @@ final class SubmissionTracker {
      */
     void polled(String queueName, String jobId, JobResult result) {
         asking.remove(jobId);
-        Map<String, Consumer<JobResult>> jobs = outstanding.get(queueName);
+        Map<String, CompletableFuture<JobResult>> jobs = outstanding.get(queueName);
         if (jobs == null || !jobs.containsKey(jobId)) {
             return;   // completed or dropped while the question was out
         }
@@ -125,9 +144,9 @@ final class SubmissionTracker {
             return;
         }
         firstMissing.remove(jobId);
-        Consumer<JobResult> onComplete = jobs.remove(jobId);
-        if (onComplete != null) {
-            onComplete.accept(result);
+        CompletableFuture<JobResult> ended = jobs.remove(jobId);
+        if (ended != null) {
+            ended.complete(result);
         }
         releaseSlot(queueName);
     }
@@ -149,6 +168,26 @@ final class SubmissionTracker {
             return;
         }
         inFlight.merge(queueName, -1, Integer::sum);
+        completeDrainIfDone();
+    }
+
+    /**
+     * Refuses every later {@link #requestSlot}, and returns the future that is completed when every slot held has been
+     * given back, that is, when every submitted job has ended.
+     */
+    CompletableFuture<Void> close() {
+        closed = true;
+        if (drained == null) {
+            drained = new CompletableFuture<>();
+        }
+        completeDrainIfDone();
+        return drained;
+    }
+
+    private void completeDrainIfDone() {
+        if (drained != null && inFlight.values().stream().allMatch(n -> n <= 0)) {
+            drained.complete(null);
+        }
     }
 
     /** Whether every {@code queueName} has zero outstanding jobs and zero waiters. See {@link GpuBrokerClient#close}. */
