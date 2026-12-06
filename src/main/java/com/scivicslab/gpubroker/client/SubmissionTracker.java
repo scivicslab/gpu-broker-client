@@ -8,7 +8,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -92,14 +91,6 @@ final class SubmissionTracker {
         CompletableFuture<JobResult> ended = new CompletableFuture<>();
         outstanding.computeIfAbsent(queueName, k -> new LinkedHashMap<>()).put(jobId, ended);
         return ended;
-    }
-
-    /** As {@link #recordSubmitted(String, String)}, with {@code onComplete} (if any) run, in this actor, when the job ends. */
-    void recordSubmitted(String queueName, String jobId, Consumer<JobResult> onComplete) {
-        CompletableFuture<JobResult> ended = recordSubmitted(queueName, jobId);
-        if (onComplete != null) {
-            ended.thenAccept(onComplete);
-        }
     }
 
     /**

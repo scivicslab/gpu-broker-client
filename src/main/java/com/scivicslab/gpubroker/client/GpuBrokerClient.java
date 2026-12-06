@@ -4,7 +4,6 @@ import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
 
 import com.scivicslab.pojoactor.core.ActorRef;
 import com.scivicslab.pojoactor.core.ActorSystem;
@@ -84,27 +83,19 @@ public final class GpuBrokerClient implements AutoCloseable {
         return http.totalSlots(queueName);
     }
 
-    /** Submits without a completion callback -- fire-and-forget beyond the flow-control wait. */
-    public JobHandle submit(String queueName, byte[] body, String contentType, Priority priority) {
-        return submit(queueName, body, contentType, priority, null);
-    }
-
     /**
-     * Blocks the calling thread until {@code queueName} has room (see the class Javadoc), then
-     * submits. {@code onComplete}, if given, runs on {@link SubmissionTracker}'s actor thread
-     * once the job reaches {@code DONE}/{@code FAILED} -- keep it quick and non-blocking, the
-     * same way any actor message handler should be.
+     * Blocks the calling thread until {@code queueName} has room (see the class Javadoc), then submits. Fire-and-forget
+     * beyond that flow-control wait; use {@link #submitForResult} to get the end of the job.
      */
-    public JobHandle submit(String queueName, byte[] body, String contentType, Priority priority,
-                             Consumer<JobResult> onComplete) {
+    public JobHandle submit(String queueName, byte[] body, String contentType, Priority priority) {
         awaitSlot(queueName);
         String jobId = post(queueName, body, contentType, priority);
-        tracker.tell(t -> t.recordSubmitted(queueName, jobId, onComplete));
+        tracker.tell(t -> t.recordSubmitted(queueName, jobId));
         return new JobHandle(jobId, queueName);
     }
 
     /**
-     * As {@link #submit}, but the end of the job is a future instead of a callback: it completes with the job's result
+     * As {@link #submit}, but the end of the job is a future: it completes with the job's result
      * (whatever its status) when the job reaches {@code DONE}/{@code FAILED}, so the caller continues with
      * {@code thenApply}/{@code thenCompose} or joins it. The future is made and completed by {@link SubmissionTracker}'s
      * own messages. The wait for room in the queue is the same as {@link #submit}'s; when that wait or the POST itself

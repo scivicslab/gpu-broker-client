@@ -121,20 +121,15 @@ class GpuBrokerClientSlowPollTest {
     }
 
     @Test
-    void theCompletionCallbackOfSubmitStillRuns() throws Exception {
+    void submitForResultCompletesWithTheJobsResult() throws Exception {
         HttpServer server = broker(GpuBrokerClientSlowPollTest::answerDone);
         GpuBrokerClient client = new GpuBrokerClient(
                 new GpuBrokerHttp("http://127.0.0.1:" + server.getAddress().getPort(), "t", Duration.ofSeconds(5)),
                 "t", 5, Duration.ofMillis(50));
-        ActorRef<java.util.List<JobResult>> seen = system.actorOf("seen", new java.util.ArrayList<JobResult>());
-        Hold called = new Hold();
         try {
-            client.submit("q", new byte[0], "text/plain", Priority.FOREGROUND, r -> {
-                seen.tell(l -> l.add(r)).join();
-                called.open();
-            });
-            assertTrue(called.await(), "the callback never ran");
-            assertEquals(JobResult.Status.DONE, seen.ask(l -> l.get(0)).join().status());
+            JobResult result = client.submitForResult("q", new byte[0], "text/plain", Priority.FOREGROUND)
+                    .get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(JobResult.Status.DONE, result.status());
         } finally {
             client.close();
             server.stop(0);

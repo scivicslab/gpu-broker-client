@@ -71,7 +71,7 @@ class SubmissionTrackerTest {
         CompletableFuture<Void> secondSlot = tracker.requestSlot("q1");
         assertFalse(secondSlot.isDone());
 
-        tracker.recordSubmitted("q1", "job-1", null);
+        tracker.recordSubmitted("q1", "job-1");
         tracker.pollOutstanding();
         assertFalse(secondSlot.isDone(), "still PENDING -- should not release yet");
 
@@ -81,18 +81,17 @@ class SubmissionTrackerTest {
     }
 
     @Test
-    void pollOutstanding_invokesTheCompletionCallback() {
+    void pollOutstanding_completesTheJobsFuture() {
         FakeJobResultPoller poller = new FakeJobResultPoller();
         SubmissionTracker tracker = inline(5, poller);
-        List<JobResult.Status> seen = new ArrayList<>();
 
         tracker.requestSlot("q1").join();
-        tracker.recordSubmitted("q1", "job-1", result -> seen.add(result.status()));
+        CompletableFuture<JobResult> ended = tracker.recordSubmitted("q1", "job-1");
 
         poller.complete("job-1");
         tracker.pollOutstanding();
 
-        assertEquals(List.of(JobResult.Status.DONE), seen);
+        assertEquals(JobResult.Status.DONE, ended.join().status());
     }
 
     @Test
@@ -103,7 +102,7 @@ class SubmissionTrackerTest {
         assertTrue(tracker.isDrained());
 
         tracker.requestSlot("q1").join();
-        tracker.recordSubmitted("q1", "job-1", null);
+        tracker.recordSubmitted("q1", "job-1");
         assertFalse(tracker.isDrained());
 
         poller.complete("job-1");
@@ -170,14 +169,13 @@ class SubmissionTrackerTest {
         java.time.Instant[] now = {java.time.Instant.parse("2026-10-25T00:00:00Z")};
         SubmissionTracker tracker = inline(1, poller, java.time.Duration.ofSeconds(60), () -> now[0]);
         tracker.requestSlot("q1");
-        java.util.List<JobResult> reported = new java.util.ArrayList<>();
-        tracker.recordSubmitted("q1", "job-1", reported::add);
+        java.util.concurrent.CompletableFuture<JobResult> reported = tracker.recordSubmitted("q1", "job-1");
 
         tracker.pollOutstanding();
         now[0] = now[0].plusSeconds(59);
         tracker.pollOutstanding();
 
-        assertTrue(reported.isEmpty(), "within the grace period the job is still waited for");
+        assertTrue(!reported.isDone(), "within the grace period the job is still waited for");
         assertTrue(!tracker.isDrained());
     }
 
@@ -187,8 +185,7 @@ class SubmissionTrackerTest {
         java.time.Instant[] now = {java.time.Instant.parse("2026-10-25T00:00:00Z")};
         SubmissionTracker tracker = inline(1, poller, java.time.Duration.ofSeconds(60), () -> now[0]);
         tracker.requestSlot("q1");
-        java.util.List<JobResult> reported = new java.util.ArrayList<>();
-        tracker.recordSubmitted("q1", "job-1", reported::add);
+        java.util.concurrent.CompletableFuture<JobResult> reported = tracker.recordSubmitted("q1", "job-1");
         java.util.concurrent.CompletableFuture<Void> parked = tracker.requestSlot("q1");
         assertTrue(!parked.isDone(), "the only slot is held by the lost job");
 
@@ -196,9 +193,8 @@ class SubmissionTrackerTest {
         now[0] = now[0].plusSeconds(60);
         tracker.pollOutstanding();
 
-        assertEquals(1, reported.size());
-        assertEquals(JobResult.Status.FAILED, reported.get(0).status());
-        assertTrue(reported.get(0).error().contains("job-1"));
+        assertEquals(JobResult.Status.FAILED, reported.join().status());
+        assertTrue(reported.join().error().contains("job-1"));
         assertTrue(parked.isDone(), "the slot the lost job held now admits the parked caller");
         assertTrue(tracker.isDrained());
     }
@@ -210,13 +206,12 @@ class SubmissionTrackerTest {
         java.time.Instant[] now = {java.time.Instant.parse("2026-10-25T00:00:00Z")};
         SubmissionTracker tracker = inline(1, poller, java.time.Duration.ofSeconds(60), () -> now[0]);
         tracker.requestSlot("q1");
-        java.util.List<JobResult> reported = new java.util.ArrayList<>();
-        tracker.recordSubmitted("q1", "job-1", reported::add);
+        java.util.concurrent.CompletableFuture<JobResult> reported = tracker.recordSubmitted("q1", "job-1");
 
         now[0] = now[0].plusSeconds(3600);
         tracker.pollOutstanding();   // must not throw, and must not fail the job
 
-        assertTrue(reported.isEmpty());
+        assertTrue(!reported.isDone());
         assertTrue(!tracker.isDrained());
     }
 
@@ -227,8 +222,7 @@ class SubmissionTrackerTest {
         java.time.Instant[] now = {java.time.Instant.parse("2026-10-25T00:00:00Z")};
         SubmissionTracker tracker = inline(1, flaky, java.time.Duration.ofSeconds(60), () -> now[0]);
         tracker.requestSlot("q1");
-        java.util.List<JobResult> reported = new java.util.ArrayList<>();
-        tracker.recordSubmitted("q1", "job-1", reported::add);
+        java.util.concurrent.CompletableFuture<JobResult> reported = tracker.recordSubmitted("q1", "job-1");
 
         tracker.pollOutstanding();            // 404 at t=0
         now[0] = now[0].plusSeconds(50);
@@ -238,6 +232,6 @@ class SubmissionTrackerTest {
         now[0] = now[0].plusSeconds(50);
         tracker.pollOutstanding();            // 404 again at t=100: the clock starts over
 
-        assertTrue(reported.isEmpty());
+        assertTrue(!reported.isDone());
     }
 }

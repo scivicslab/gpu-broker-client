@@ -15,7 +15,7 @@ public record JobResult(Status status, byte[] body, String contentType, String e
         /**
          * The broker answered 404: it has no such job. Produced by the poller and consumed by
          * {@code SubmissionTracker}, which waits a grace period and then reports the job as
-         * {@link #FAILED}; never passed to a completion callback.
+         * {@link #FAILED}; never the result of a finished job.
          */
         UNKNOWN
     }
