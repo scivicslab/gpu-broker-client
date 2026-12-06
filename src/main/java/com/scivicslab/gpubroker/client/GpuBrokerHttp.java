@@ -1,11 +1,21 @@
 package com.scivicslab.gpubroker.client;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+
+import com.scivicslab.pojoactor.core.ActorRef;
+import com.scivicslab.pojoactor.core.ActorSystem;
+import com.scivicslab.pojoactor.core.scheduler.Scheduler;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -17,7 +27,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * caller's own thread) and from {@link BrokerPoller} (that actor's own
  * mailbox thread) alike.
  */
-final class GpuBrokerHttp implements JobResultPoller {
+final class GpuBrokerHttp implements JobResultPoller, AutoCloseable {
 
     private final String baseUrl;
     private final String submitterId;
@@ -26,6 +36,10 @@ final class GpuBrokerHttp implements JobResultPoller {
 
     private final java.time.Duration pollTimeout;
     private final HttpClient httpClient;
+    /** The actor system every exchange runs in, and that {@link GpuBrokerClient} builds its own actors in. */
+    private final ActorSystem system;
+    /** Sends each exchange's deadline to its {@link Deadline} actor. */
+    private final Scheduler deadlines = new Scheduler(1);
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     GpuBrokerHttp(String baseUrl, String submitterId) {
@@ -36,7 +50,20 @@ final class GpuBrokerHttp implements JobResultPoller {
         this.baseUrl = baseUrl;
         this.submitterId = submitterId;
         this.pollTimeout = pollTimeout;
-        this.httpClient = HttpClient.newBuilder().connectTimeout(pollTimeout).build();
+        this.system = new ActorSystem("gpu-broker-client-" + submitterId);
+        // The client's own work runs on the system's managed pool, so the JDK builds no pool of real threads behind our back.
+        this.httpClient = HttpClient.newBuilder().connectTimeout(pollTimeout).executor(system.getManagedThreadPool()).build();
+    }
+
+    ActorSystem system() {
+        return system;
+    }
+
+    /** Ends the deadlines and the actor system; calls after this fail. */
+    @Override
+    public void close() {
+        deadlines.close();
+        system.terminate();
     }
 
     /** Returns the new {@code jobId}. Throws {@link GpuBrokerClientException} on anything but {@code 202}. */
@@ -48,16 +75,16 @@ final class GpuBrokerHttp implements JobResultPoller {
                 .header("X-Submitter-Id", submitterId)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body))
                 .build();
-        HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() == 429) {
+        Answer response = send(request, false);
+        if (response.status() == 429) {
             throw new GpuBrokerClientException(
                     "gpu-broker rejected submission to " + queueName + " (429: over the server's admission limit for " + submitterId + ")");
         }
-        if (response.statusCode() != 202) {
+        if (response.status() != 202) {
             throw new GpuBrokerClientException(
-                    "unexpected status " + response.statusCode() + " from POST /jobs/" + queueName);
+                    "unexpected status " + response.status() + " from POST /jobs/" + queueName);
         }
-        return response.body();
+        return new String(response.body(), StandardCharsets.UTF_8);
     }
 
     /**
@@ -71,12 +98,12 @@ final class GpuBrokerHttp implements JobResultPoller {
                 .uri(URI.create(baseUrl + "/queues"))
                 .GET()
                 .build();
-        HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() != 200) {
+        Answer response = send(request, false);
+        if (response.status() != 200) {
             throw new GpuBrokerClientException(
-                    "unexpected status " + response.statusCode() + " from GET /queues");
+                    "unexpected status " + response.status() + " from GET /queues");
         }
-        return parseTotalSlots(response.body(), queueName);
+        return parseTotalSlots(new String(response.body(), StandardCharsets.UTF_8), queueName);
     }
 
     /** Reads {@code totalSlots} of the queue named {@code queueName} out of a {@code GET /queues} body;
@@ -106,13 +133,13 @@ final class GpuBrokerHttp implements JobResultPoller {
                 .timeout(pollTimeout)
                 .GET()
                 .build();
-        HttpResponse<byte[]> response = sendWithin(request, HttpResponse.BodyHandlers.ofByteArray());
-        if (response.statusCode() == 404) {
+        Answer response = send(request, true);
+        if (response.status() == 404) {
             return JobResult.unknown();
         }
-        if (response.statusCode() != 200) {
+        if (response.status() != 200) {
             throw new GpuBrokerClientException(
-                    "unexpected status " + response.statusCode() + " from GET /jobs/" + queueName + "/" + jobId);
+                    "unexpected status " + response.status() + " from GET /jobs/" + queueName + "/" + jobId);
         }
         return parseJobResult(response.body());
     }
@@ -134,35 +161,122 @@ final class GpuBrokerHttp implements JobResultPoller {
         }
     }
 
+    /** What came back: the status and the whole body. */
+    private record Answer(int status, byte[] body) {
+    }
+
     /**
-     * Like {@link #send}, but the whole answer, body included, must be in within {@link #pollTimeout}: a request
-     * timeout alone does not bound the reading of the body.
+     * One request and its whole answer. It runs as a message to an actor made for it, on the system's managed pool; a
+     * {@code bounded} one must be in, body included, within {@link #pollTimeout}. The limit is a message the Scheduler sends,
+     * when the time comes, to a second actor, which closes the body stream: that ends a read the server has stalled, which a
+     * request timeout alone does not.
      */
-    private <T> HttpResponse<T> sendWithin(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler) {
-        // The future is the JDK client's own, joined on the spot with a deadline; nothing of ours runs behind it.
-        var pending = httpClient.sendAsync(request, bodyHandler);
+    private Answer send(HttpRequest request, boolean bounded) {
+        String name = "http-" + UUID.randomUUID();
+        ActorRef<Exchange> exchange = system.actorOf(name, new Exchange(httpClient, request, pollTimeout));
+        ActorRef<Deadline> deadline = system.actorOf(name + "-deadline", new Deadline());
+        String task = bounded
+                ? deadlines.scheduleOnce(name, deadline, Deadline::expire, pollTimeout.toMillis(), TimeUnit.MILLISECONDS)
+                : null;
         try {
-            return pending.get(pollTimeout.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
-        } catch (java.util.concurrent.TimeoutException e) {
-            pending.cancel(true);
-            throw new GpuBrokerClientException(request.method() + " " + request.uri() + " timed out after " + pollTimeout, e);
-        } catch (java.util.concurrent.ExecutionException e) {
+            return exchange.ask(e -> e.run(deadline), system.getManagedThreadPool()).get();
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof RuntimeException failure) {
+                throw failure;
+            }
             throw new GpuBrokerClientException(request.method() + " " + request.uri() + " failed", e.getCause());
         } catch (InterruptedException e) {
-            pending.cancel(true);
+            deadline.tell(Deadline::expire);
             Thread.currentThread().interrupt();
             throw new GpuBrokerClientException(request.method() + " " + request.uri() + " interrupted", e);
+        } finally {
+            if (task != null) {
+                deadlines.cancelTask(task);
+            }
+            system.removeActor(name);
+            system.removeActor(name + "-deadline");
         }
     }
 
-    private <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler) {
-        try {
-            return httpClient.send(request, bodyHandler);
-        } catch (IOException e) {
-            throw new GpuBrokerClientException(request.method() + " " + request.uri() + " failed", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new GpuBrokerClientException(request.method() + " " + request.uri() + " interrupted", e);
+    /** One request: sends it and reads the answer. A plain POJO; its turn waits on the network, on the managed pool. */
+    private static final class Exchange {
+        private final HttpClient client;
+        private final HttpRequest request;
+        private final java.time.Duration limit;
+
+        Exchange(HttpClient client, HttpRequest request, java.time.Duration limit) {
+            this.client = client;
+            this.request = request;
+            this.limit = limit;
+        }
+
+        Answer run(ActorRef<Deadline> deadline) {
+            HttpResponse<InputStream> response;
+            try {
+                response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            } catch (HttpTimeoutException e) {
+                throw timedOut(e);
+            } catch (IOException e) {
+                throw new GpuBrokerClientException(request.method() + " " + request.uri() + " failed", e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new GpuBrokerClientException(request.method() + " " + request.uri() + " interrupted", e);
+            }
+            try (InputStream body = response.body()) {
+                deadline.tell(d -> d.bodyOpened(body));
+                byte[] bytes = null;
+                IOException readFailure = null;
+                try {
+                    bytes = body.readAllBytes();
+                } catch (IOException e) {
+                    readFailure = e;
+                }
+                if (deadline.ask(Deadline::expired).join()) {
+                    throw timedOut(readFailure);
+                }
+                if (readFailure != null) {
+                    throw new GpuBrokerClientException(request.method() + " " + request.uri() + " failed", readFailure);
+                }
+                return new Answer(response.statusCode(), bytes);
+            } catch (IOException e) {
+                throw new GpuBrokerClientException(request.method() + " " + request.uri() + " failed", e);
+            }
+        }
+
+        private GpuBrokerClientException timedOut(Throwable cause) {
+            return new GpuBrokerClientException(request.method() + " " + request.uri() + " timed out after " + limit, cause);
+        }
+    }
+
+    /** The limit of one request: remembers the body stream once it is open, and closes it when the time is up. */
+    private static final class Deadline {
+        private InputStream body;
+        private boolean expired;
+
+        void bodyOpened(InputStream opened) {
+            body = opened;
+            if (expired) {
+                close(opened);
+            }
+        }
+
+        void expire() {
+            expired = true;
+            if (body != null) {
+                close(body);
+            }
+        }
+
+        boolean expired() {
+            return expired;
+        }
+
+        private static void close(InputStream stream) {
+            try {
+                stream.close();
+            } catch (IOException e) {
+                // the read it was meant to stop has ended by itself
+            }
         }
     }
 }

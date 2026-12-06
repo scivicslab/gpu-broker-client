@@ -18,6 +18,11 @@ class GpuBrokerHttpTest {
 
     private final GpuBrokerHttp http = new GpuBrokerHttp("http://127.0.0.1:1", "test-submitter");
 
+    @org.junit.jupiter.api.AfterEach
+    void closeHttp() {
+        http.close();
+    }
+
     @Test
     void parseTotalSlots_knownQueue_returnsItsTotalSlots() {
         assertEquals(2, http.parseTotalSlots(QUEUES, "whisper-transcript"));
@@ -44,11 +49,12 @@ class GpuBrokerHttpTest {
             exchange.close();
         });
         server.start();
+        GpuBrokerHttp real = new GpuBrokerHttp("http://127.0.0.1:" + server.getAddress().getPort(), "test");
         try {
-            GpuBrokerHttp real = new GpuBrokerHttp("http://127.0.0.1:" + server.getAddress().getPort(), "test");
 
             assertEquals(JobResult.Status.UNKNOWN, real.getJobResult("marker-ocr", "gone").status());
         } finally {
+            real.close();
             server.stop(0);
         }
     }
@@ -63,9 +69,9 @@ class GpuBrokerHttpTest {
             exchange.close();
         });
         server.start();
-        try {
-            GpuBrokerHttp real = new GpuBrokerHttp("http://127.0.0.1:" + server.getAddress().getPort(), "test",
+        GpuBrokerHttp real = new GpuBrokerHttp("http://127.0.0.1:" + server.getAddress().getPort(), "test",
                     java.time.Duration.ofMillis(300));
+        try {
             long start = System.nanoTime();
             GpuBrokerClientException e = assertThrows(GpuBrokerClientException.class, () -> real.getJobResult("q", "stuck"));
             long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
@@ -73,6 +79,7 @@ class GpuBrokerHttpTest {
             org.junit.jupiter.api.Assertions.assertTrue(e.getMessage().contains("timed out"), e.getMessage());
         } finally {
             release.open();
+            real.close();
             server.stop(0);
         }
     }
@@ -90,12 +97,17 @@ class GpuBrokerHttpTest {
             exchange.close();
         });
         server.start();
-        try {
-            GpuBrokerHttp real = new GpuBrokerHttp("http://127.0.0.1:" + server.getAddress().getPort(), "test",
+        GpuBrokerHttp real = new GpuBrokerHttp("http://127.0.0.1:" + server.getAddress().getPort(), "test",
                     java.time.Duration.ofMillis(300));
-            assertThrows(GpuBrokerClientException.class, () -> real.getJobResult("q", "stuck"));
+        try {
+            long start = System.nanoTime();
+            GpuBrokerClientException e = assertThrows(GpuBrokerClientException.class, () -> real.getJobResult("q", "stuck"));
+            long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
+            org.junit.jupiter.api.Assertions.assertTrue(elapsedMillis < 5_000, "gave up after the timeout, took " + elapsedMillis);
+            org.junit.jupiter.api.Assertions.assertTrue(e.getMessage().contains("timed out"), e.getMessage());
         } finally {
             release.open();
+            real.close();
             server.stop(0);
         }
     }

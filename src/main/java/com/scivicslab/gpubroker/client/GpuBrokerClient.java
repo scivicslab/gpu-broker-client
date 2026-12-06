@@ -30,7 +30,6 @@ public final class GpuBrokerClient implements AutoCloseable {
     private static final Duration POLL_INTERVAL = Duration.ofSeconds(2);
 
     private final GpuBrokerHttp http;
-    private final ActorSystem system;
     private final ActorRef<SubmissionTracker> tracker;
     private final ActorRef<BrokerPoller> poller;
     private final Scheduler scheduler;
@@ -50,7 +49,7 @@ public final class GpuBrokerClient implements AutoCloseable {
     /** The wiring, with the broker's HTTP side and the poll interval given: what tests with a stand-in broker use. */
     GpuBrokerClient(GpuBrokerHttp http, String submitterId, int targetInFlightPerQueue, Duration pollInterval) {
         this.http = http;
-        this.system = new ActorSystem("gpu-broker-client-" + submitterId);
+        ActorSystem system = http.system();
         this.poller = system.actorOf(BrokerPoller.ACTOR, new BrokerPoller(http));
         this.tracker = system.actorOf("submission-tracker", new SubmissionTracker(targetInFlightPerQueue, this::askBroker));
         this.scheduler = new Scheduler();
@@ -121,7 +120,7 @@ public final class GpuBrokerClient implements AutoCloseable {
 
     /** Waits for a slot in {@code queueName}; throws {@link IllegalStateException} when the client is closed. */
     private void awaitSlot(String queueName) {
-        if (!system.isAlive()) {
+        if (!http.system().isAlive()) {
             throw new IllegalStateException("GpuBrokerClient is closed");
         }
         try {
@@ -153,11 +152,11 @@ public final class GpuBrokerClient implements AutoCloseable {
      */
     @Override
     public void close() {
-        if (!system.isAlive()) {
+        if (!http.system().isAlive()) {
             return;
         }
         tracker.ask(SubmissionTracker::close).join().join();
         scheduler.close();
-        system.terminate();
+        http.close();
     }
 }
